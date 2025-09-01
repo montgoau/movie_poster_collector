@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""
+IMDb Top Poster Downloader (overall + per-genre, multi-poster, CSV log, dedup aware)
+
+• Builds an overall Top-N list of feature films from IMDb public datasets using an IMDb-style weighted rating.
+• Optionally builds per-genre Top-N lists (e.g., Top 100 Action, Top 100 Drama, …).
+• Downloads poster images from TMDb, preferring likely theatrical one-sheets.
+• Enforces a minimum size (default long edge ≥ 2160 ≈ “4K vertical”).
+• Saves up to --max-per-movie posters per title (default 1).
+• Writes a CSV log of all saves/skips with reasons and list names.
+• Deduplication (Option C): download posters once per movie; later lists log status=DUPLICATE and point to the original saved path.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import pandas as pd
+import requests
+from tqdm import tqdm
+
+# ---------------- Constants ----------------
+IMDB_BASE = "https://datasets.imdbws.com/"
+IMDB_BASICS = "title.basics.tsv.gz"
+IMDB_RATINGS = "title.ratings.tsv.gz"
+
+TMDB_API_BASE = "https://api.themoviedb.org/3"
+TMDB_FIND_ENDPOINT = "/find/{imdb_id}"
+TMDB_IMAGES_ENDPOINT = "/movie/{tmdb_id}/images"
+
+HEADERS = {"User-Agent": "IMDbTopPosterDownloader/2.2"}
+
+# ---------------- Helpers ----------------
+def die(msg: str, code: int = 1) -> None:
+    print(f"[error] {msg}", file=sys.stderr)
+    sys.exit(code)
+
+def safe_filename(name: str, max_len: int = 150) -> str:
+    name = re.sub(r'[\\/:*?"<>|]+', "_", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name[:max_len]
+
+@dataclass
+class Poster:
+    file_path: str
+    width: int
+    height: int
+    language: Optional[str]
+    vote_average: float
+    vote_count: int
+
+    @property
+    def longer_edge(self) -> int:
+        return max(self.width, self.height)
+
+# ---------------- IMDb dataset ----------------
+def download(url: str, dest: Path, chunk: int = 1 << 16) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with requests.get(url, headers=HEADERS, stream=True, timeout=60) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for part in r.iter_content(chunk_size=chunk):
+                if part:
+                    f.write(part)
+
+def load_imdb(cache_dir: Path) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    basics_path, ratings_path = cache_dir / IMDB_BASICS, cache_dir / IMDB_RATINGS
+    if not basics_path.exists():
+        print("Downloading IMDb basics…")
+        download(IMDB_BASE + IMDB_BASICS, basics_path)
+    if not ratings_path.exists():
+        print("Downloading IMDb ratings…")
+        download(IMDB_BASE + IMDB_RATINGS, ratings_path)
+
+    basics = pd.read_csv(
+        basics_path,
+        sep="\t",
+        compression="gzip",
+        usecols=["tconst", "primaryTitle", "startYear", "titleType", "isAdult", "genres"],
+        dtype={"tconst": "string", "primaryTitle": "string", "startYear": "string",
+               "titleType": "string", "isAdult": "Int8", "genres": "string"},
+        na_values="\\N",
+        keep_default_na=True,
+    )
+    ratings = pd.read_csv(
+        ratings_path,
+        sep="\t",
+        compression="gzip",
+        usecols=["tconst", "averageRating", "numVotes"],
+        dtype={"tconst": "string", "averageRating": "float32", "numVotes": "int32"},
+        na_values="\\N",
+        keep_default_na=True,
+    )
+    return basics, ratings
+
+def _compute_weighted(df: pd.DataFrame, min_votes: int) -> pd.DataFrame:
+    C = df["averageRating"].mean()
+    m = float(min_votes)
+    v = df["numVotes"].astype("float32")
+    R = df["averageRating"].astype("float32")
+    df = df.copy()
+    df["weightedRating"] = (v / (v + m)) * R + (m / (v + m)) * C
+    return df
+
+def compute_top_overall(basics: pd.DataFrame, ratings: pd.DataFrame,
+                        limit: int = 500, min_votes: int = 25_000) -> pd.DataFrame:
+    df = basics.merge(ratings, on="tconst", how="inner")
+    df = df[(df["titleType"] == "movie") & (df["isAdult"] == 0)].copy()
+    df = df[df["startYear"].notna()].copy()
+    df["year"] = pd.to_numeric(df["startYear"], errors="coerce").astype("Int32")
+    df = df[df["numVotes"] >= min_votes].copy()
+    df = _compute_weighted(df, min_votes)
+    df.sort_values(["weightedRating", "numVotes", "averageRating"],
+                   ascending=[False, False, False], inplace=True)
+    df = df.head(limit).reset_index(drop=True)
+    df["rank"] = df.index + 1
+    df["list_name"] = "overall"
+    return df
+
+def compute_top_by_genre(basics: pd.DataFrame, ratings: pd.DataFrame,
+                         genres: List[str], per_genre_limit: int, min_votes: int) -> Dict[str, pd.DataFrame]:
+    out: Dict[str, pd.DataFrame] = {}
+    base = basics.merge(ratings, on="tconst", how="inner")
+    base = base[(base["titleType"] == "movie") & (base["isAdult"] == 0)].copy()
+    base = base[base["startYear"].notna()].copy()
+    base["year"] = pd.to_numeric(base["startYear"], errors="coerce").astype("Int32")
+    base = base[base["numVotes"] >= min_votes].copy()
+    base["genres"] = base["genres"].fillna("").astype(str)
+
+    for g in genres:
+        g_clean = g.strip()
+        if not g_clean:
+            continue
+        # Normalize user input like "film noir" -> "film-noir" (IMDb canonical token is "Film-Noir")
+        g_token = re.sub(r"\s+", "-", g_clean)
+        # Match whole tokens at comma boundaries (IMDb genres are comma-delimited). Non-capturing groups avoid pandas warnings.
+        pattern = fr"(?:^|,){re.escape(g_token)}(?:,|$)"
+        mask = base["genres"].str.contains(pattern, case=False, regex=True)
+
+        df = base[mask].copy()
+        if df.empty:
+            out[g_clean] = df
+            continue
+        df = _compute_weighted(df, min_votes)
+        df.sort_values(["weightedRating", "numVotes", "averageRating"],
+                       ascending=[False, False, False], inplace=True)
+        df = df.head(per_genre_limit).reset_index(drop=True)
+        df["rank"] = df.index + 1
+        df["list_name"] = f"genre:{g_clean}"
+        out[g_clean] = df
+    return out
+
+# ---------------- TMDb ----------------
+class TMDbClient:
+    def __init__(self, api_key: Optional[str] = None):
+        self.api_key = api_key or os.getenv("TMDB_API_KEY")
+        if not self.api_key:
+            die("TMDB_API_KEY is not set. Export it or pass --tmdb-key.")
+        self.s = requests.Session()
+        self.s.headers.update(HEADERS)
+
+    def _get(self, path: str, params: Dict) -> dict:
+        params = {k: v for k, v in params.items() if v is not None}
+        params["api_key"] = self.api_key
+        r = self.s.get(TMDB_API_BASE + path, params=params, timeout=30)
+        if r.status_code == 429:
+            time.sleep(2)
+            r = self.s.get(TMDB_API_BASE + path, params=params, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    def find_tmdb_id(self, imdb_id: str) -> Optional[int]:
+        d = self._get(TMDB_FIND_ENDPOINT.format(imdb_id=imdb_id), {"external_source": "imdb_id"})
+        m = d.get("movie_results") or []
+        return int(m[0]["id"]) if m else None
+
+    def get_posters(self, tmdb_id: int, include_langs: str = "en,null") -> List[Poster]:
+        d = self._get(TMDB_IMAGES_ENDPOINT.format(tmdb_id=tmdb_id), {"include_image_language": include_langs})
+        posters: List[Poster] = []
+        for p in (d.get("posters") or []):
+            posters.append(Poster(
+                file_path=p.get("file_path"),
+                width=int(p.get("width", 0) or 0),
+                height=int(p.get("height", 0) or 0),
+                language=p.get("iso_639_1"),
+                vote_average=float(p.get("vote_average", 0.0) or 0.0),
+                vote_count=int(p.get("vote_count", 0) or 0),
+            ))
+        return posters
+
+    def build_url(self, file_path: str) -> str:
+        return f"https://image.tmdb.org/t/p/original{file_path}"
+
+# ---------------- Download ----------------
+def download_image(url: str, dest: Path) -> bool:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with requests.get(url, headers=HEADERS, stream=True, timeout=60) as r:
+        if r.status_code == 404:
+            return False
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for ch in r.iter_content(1 << 16):
+                if ch:
+                    f.write(ch)
+    return True
+
+# ---------------- Processing ----------------
+def process_list(
+    list_df: pd.DataFrame,
+    list_name: str,
+    out_dir: Path,
+    tmdb: TMDbClient,
+    min_long_edge: int,
+    accept_smaller: bool,
+    english_preferred: bool,
+    theatrical_only: bool,
+    max_per_movie: int,
+    writer: csv.writer,
+    seen_paths: Dict[str, str],
+) -> None:
+    # per-genre subfolders for neatness
+    if list_name.startswith("genre:"):
+        genre = list_name.split(":", 1)[1]
+        out_dir = out_dir / "genre" / safe_filename(genre)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    langs = "en,null" if english_preferred else "null,en"
+
+    for rank, row in enumerate(
+        tqdm(list_df.itertuples(index=False), total=len(list_df), desc=f"{list_name} posters"),
+        start=1,
+    ):
+        imdb_id = row.tconst
+        title = str(row.primaryTitle)
+        year = int(row.year) if pd.notna(row.year) else None
+
+        # Dedup across lists: if we've saved this title before, log DUPLICATE and point to first path
+        if imdb_id in seen_paths:
+            writer.writerow([list_name, rank, imdb_id, "", title, year, row.averageRating, row.numVotes,
+                             "", "", "", "", "", "", seen_paths[imdb_id], "", "DUPLICATE"])
+            continue
+
+        tmdb_id = tmdb.find_tmdb_id(imdb_id)
+        if not tmdb_id:
+            writer.writerow([list_name, rank, imdb_id, "", title, year, row.averageRating, row.numVotes,
+                             "", "", "", "", "", "", "", "", "NO_TMDB_ID"])
+            continue
+
+        posters = tmdb.get_posters(tmdb_id, include_langs=langs)
+        if not posters:
+            writer.writerow([list_name, rank, imdb_id, tmdb_id, title, year, row.averageRating, row.numVotes,
+                             "", "", "", "", "", "", "", "", "NO_POSTERS"])
+            continue
+
+        if theatrical_only:
+            posters = [p for p in posters if p.language in ("en", None)]
+            if not posters:
+                writer.writerow([list_name, rank, imdb_id, tmdb_id, title, year, row.averageRating, row.numVotes,
+                                 "", "", "", "", "", "", "", "", "NO_MATCH_THEATRICAL_LANG"])
+                continue
+
+        posters = [p for p in posters if (p.longer_edge >= min_long_edge or accept_smaller)]
+        if not posters:
+            writer.writerow([list_name, rank, imdb_id, tmdb_id, title, year, row.averageRating, row.numVotes,
+                             "", "", "", "", "", "", "", "", "NO_POSTER_MEETS_SIZE"])
+            continue
+
+        posters.sort(key=lambda p: (p.vote_average, p.vote_count, p.longer_edge, p.width * p.height),
+                     reverse=True)
+
+        saved = 0
+        for i, p in enumerate(posters, start=1):
+            if saved >= max_per_movie:
+                break
+            url = tmdb.build_url(p.file_path)
+            suffix = f"-{i:02d}" if max_per_movie > 1 else ""
+            fname = f"{rank:03d}-{safe_filename(title)}({year})-{imdb_id}{suffix}.jpg"
+            dest = out_dir / fname
+            ok = download_image(url, dest)
+            status = "OK" if ok else "DL_FAIL"
+            if ok:
+                saved += 1
+                # remember the very first saved path for dedup logging later
+                if imdb_id not in seen_paths:
+                    seen_paths[imdb_id] = str(dest)
+            writer.writerow([list_name, rank, imdb_id, tmdb_id, title, year, row.averageRating, row.numVotes,
+                             i, p.width, p.height, p.language, f"{p.vote_average:.2f}", p.vote_count,
+                             str(dest if ok else ""), url, status])
+
+        if saved == 0:
+            writer.writerow([list_name, rank, imdb_id, tmdb_id, title, year, row.averageRating, row.numVotes,
+                             "", "", "", "", "", "", "", "", "NO_SAVED_AFTER_FILTERS"])
+
+# ---------------- Run ----------------
+def run(
+    out_dir: Path,
+    limit: int,
+    min_votes: int,
+    min_long_edge: int,
+    accept_smaller: bool,
+    english_preferred: bool,
+    tmdb_key: Optional[str],
+    cache_dir: Path,
+    max_per_movie: int,
+    theatrical_only: bool,
+    log_csv: Path,
+    genres: List[str],
+    per_genre_limit: int,
+    skip_overall: bool,
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    basics, ratings = load_imdb(cache_dir)
+    tmdb = TMDbClient(tmdb_key)
+    seen_paths: Dict[str, str] = {}
+
+    with open(log_csv, "w", newline="", encoding="utf-8") as logf:
+        writer = csv.writer(logf)
+        writer.writerow([
+            "list", "rank_in_list", "imdb_id", "tmdb_id", "title", "year", "avgRating", "numVotes",
+            "poster_idx", "poster_w", "poster_h", "poster_lang", "poster_vote_avg", "poster_vote_cnt",
+            "saved_path", "poster_url", "status"
+        ])
+
+        if not skip_overall:
+            overall = compute_top_overall(basics, ratings, limit=limit, min_votes=min_votes)
+            process_list(overall, "overall", out_dir, tmdb, min_long_edge, accept_smaller,
+                         english_preferred, theatrical_only, max_per_movie, writer, seen_paths)
+
+        if genres:
+            by_genre = compute_top_by_genre(basics, ratings, genres, per_genre_limit, min_votes)
+            for g, df in by_genre.items():
+                name = f"genre:{g}"
+                process_list(df, name, out_dir, tmdb, min_long_edge, accept_smaller,
+                             english_preferred, theatrical_only, max_per_movie, writer, seen_paths)
+
+# ---------------- CLI ----------------
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Download highest-res posters for IMDb top-rated movies via TMDb (overall + per-genre, dedup aware)"
+    )
+    p.add_argument("--out", type=Path, default=Path("posters"), help="Output directory for posters")
+    p.add_argument("--limit", type=int, default=500, help="Overall Top-N to process")
+    p.add_argument("--min-votes", type=int, default=25000, help="Minimum votes for inclusion")
+    p.add_argument("--min-long-edge", type=int, default=2160, help="Minimum longer edge in pixels (4K vertical ≈ 2160)")
+    p.add_argument("--accept-smaller", action="store_true", help="Allow saving posters smaller than --min-long-edge")
+    p.add_argument("--english-preferred", action="store_true", help="Prefer English/neutral posters when querying TMDb")
+    p.add_argument("--tmdb-key", default=os.getenv("TMDB_API_KEY"), help="TMDb API key (or set TMDB_API_KEY env var)")
+    p.add_argument("--cache", type=Path, default=Path(".imdb_cache"), help="IMDb datasets cache folder")
+    p.add_argument("--max-per-movie", type=int, default=1, help="Maximum posters to save per title after filtering and sorting")
+    p.add_argument("--theatrical-only", action="store_true", help="Heuristic: keep likely theatrical one-sheets (English/neutral + highest-voted)")
+    p.add_argument("--log", type=Path, default=Path("download_log.csv"), help="CSV log path")
+    p.add_argument("--genres", type=str, default="", help="Comma-separated genres for per-genre lists (e.g., 'Action,Drama,Sci-Fi')")
+    p.add_argument("--per-genre-limit", type=int, default=100, help="Number of top movies per genre")
+    p.add_argument("--skip-overall", action="store_true", help="Only process per-genre lists; skip overall Top-N")
+    return p.parse_args(argv)
+
+if __name__ == "__main__":
+    args = parse_args()
+    genres = [g.strip() for g in args.genres.split(",") if g.strip()] if args.genres else []
+    run(
+        out_dir=args.out,
+        limit=args.limit,
+        min_votes=args.min_votes,
+        min_long_edge=args.min_long_edge,
+        accept_smaller=args.accept_smaller,
+        english_preferred=args.english_preferred,
+        tmdb_key=args.tmdb_key,
+        cache_dir=args.cache,
+        max_per_movie=args.max_per_movie,
+        theatrical_only=args.theatrical_only,
+        log_csv=args.log,
+        genres=genres,
+        per_genre_limit=args.per_genre_limit,
+        skip_overall=args.skip_overall,
+    )
