@@ -4,11 +4,11 @@ IMDb Top Poster Downloader (overall + per-genre, multi-poster, CSV log, dedup aw
 
 • Builds an overall Top-N list of feature films from IMDb public datasets using an IMDb-style weighted rating.
 • Optionally builds per-genre Top-N lists (e.g., Top 100 Action, Top 100 Drama, …).
-• Downloads poster images from TMDb, preferring likely theatrical one-sheets.
-• Enforces a minimum size (default long edge ≥ 2160 ≈ “4K vertical”).
-• Saves up to --max-per-movie posters per title (default 1).
+• Downloads poster images from TMDb.
+• Filters by minimum resolution (default ≥ 2000x3000) and English language only (default).
+• Saves all eligible posters per title when --all-eligible is set (ignores --max-per-movie).
 • Writes a CSV log of all saves/skips with reasons and list names.
-• Deduplication (Option C): download posters once per movie; later lists log status=DUPLICATE and point to the original saved path.
+• Deduplication: download posters once per movie; later lists log status=DUPLICATE pointing to original path.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ TMDB_API_BASE = "https://api.themoviedb.org/3"
 TMDB_FIND_ENDPOINT = "/find/{imdb_id}"
 TMDB_IMAGES_ENDPOINT = "/movie/{tmdb_id}/images"
 
-HEADERS = {"User-Agent": "IMDbTopPosterDownloader/2.2"}
+HEADERS = {"User-Agent": "IMDbTopPosterDownloader/2.3"}
 
 # ---------------- Helpers ----------------
 def die(msg: str, code: int = 1) -> None:
@@ -56,10 +56,6 @@ class Poster:
     language: Optional[str]
     vote_average: float
     vote_count: int
-
-    @property
-    def longer_edge(self) -> int:
-        return max(self.width, self.height)
 
 # ---------------- IMDb dataset ----------------
 def download(url: str, dest: Path, chunk: int = 1 << 16) -> None:
@@ -140,9 +136,7 @@ def compute_top_by_genre(basics: pd.DataFrame, ratings: pd.DataFrame,
         g_clean = g.strip()
         if not g_clean:
             continue
-        # Normalize user input like "film noir" -> "film-noir" (IMDb canonical token is "Film-Noir")
-        g_token = re.sub(r"\s+", "-", g_clean)
-        # Match whole tokens at comma boundaries (IMDb genres are comma-delimited). Non-capturing groups avoid pandas warnings.
+        g_token = re.sub(r"\s+", "-", g_clean)  # normalize "film noir" -> "film-noir"
         pattern = fr"(?:^|,){re.escape(g_token)}(?:,|$)"
         mask = base["genres"].str.contains(pattern, case=False, regex=True)
 
@@ -183,7 +177,8 @@ class TMDbClient:
         m = d.get("movie_results") or []
         return int(m[0]["id"]) if m else None
 
-    def get_posters(self, tmdb_id: int, include_langs: str = "en,null") -> List[Poster]:
+    def get_posters(self, tmdb_id: int, include_langs: str = "en") -> List[Poster]:
+        # include_langs='en' ensures TMDb only returns English posters
         d = self._get(TMDB_IMAGES_ENDPOINT.format(tmdb_id=tmdb_id), {"include_image_language": include_langs})
         posters: List[Poster] = []
         for p in (d.get("posters") or []):
@@ -219,11 +214,12 @@ def process_list(
     list_name: str,
     out_dir: Path,
     tmdb: TMDbClient,
-    min_long_edge: int,
-    accept_smaller: bool,
-    english_preferred: bool,
-    theatrical_only: bool,
+    min_width: int,
+    min_height: int,
+    english_only: bool,
+    theatrical_only: bool,  # kept for compatibility; ignored when english_only=True
     max_per_movie: int,
+    all_eligible: bool,
     writer: csv.writer,
     seen_paths: Dict[str, str],
 ) -> None:
@@ -233,7 +229,7 @@ def process_list(
         out_dir = out_dir / "genre" / safe_filename(genre)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    langs = "en,null" if english_preferred else "null,en"
+    include_langs = "en" if english_only else "en,null"
 
     for rank, row in enumerate(
         tqdm(list_df.itertuples(index=False), total=len(list_df), desc=f"{list_name} posters"),
@@ -243,7 +239,7 @@ def process_list(
         title = str(row.primaryTitle)
         year = int(row.year) if pd.notna(row.year) else None
 
-        # Dedup across lists: if we've saved this title before, log DUPLICATE and point to first path
+        # Dedup across lists
         if imdb_id in seen_paths:
             writer.writerow([list_name, rank, imdb_id, "", title, year, row.averageRating, row.numVotes,
                              "", "", "", "", "", "", seen_paths[imdb_id], "", "DUPLICATE"])
@@ -255,41 +251,42 @@ def process_list(
                              "", "", "", "", "", "", "", "", "NO_TMDB_ID"])
             continue
 
-        posters = tmdb.get_posters(tmdb_id, include_langs=langs)
+        posters = tmdb.get_posters(tmdb_id, include_langs=include_langs)
         if not posters:
             writer.writerow([list_name, rank, imdb_id, tmdb_id, title, year, row.averageRating, row.numVotes,
                              "", "", "", "", "", "", "", "", "NO_POSTERS"])
             continue
 
-        if theatrical_only:
-            posters = [p for p in posters if p.language in ("en", None)]
-            if not posters:
-                writer.writerow([list_name, rank, imdb_id, tmdb_id, title, year, row.averageRating, row.numVotes,
-                                 "", "", "", "", "", "", "", "", "NO_MATCH_THEATRICAL_LANG"])
-                continue
+        # Strict English-only filter
+        if english_only:
+            posters = [p for p in posters if p.language == "en"]
 
-        posters = [p for p in posters if (p.longer_edge >= min_long_edge or accept_smaller)]
+        # (Optional) legacy heuristic: keep likely theatrical one-sheets
+        if (not english_only) and theatrical_only:
+            posters = [p for p in posters if p.language in ("en", None)]
+
+        # Resolution filter: width >= min_width AND height >= min_height
+        posters = [p for p in posters if (p.width >= min_width and p.height >= min_height)]
         if not posters:
             writer.writerow([list_name, rank, imdb_id, tmdb_id, title, year, row.averageRating, row.numVotes,
-                             "", "", "", "", "", "", "", "", "NO_POSTER_MEETS_SIZE"])
+                             "", "", "", "", "", "", "", "", "NO_POSTER_MEETS_SIZE_OR_LANG"])
             continue
 
-        posters.sort(key=lambda p: (p.vote_average, p.vote_count, p.longer_edge, p.width * p.height),
-                     reverse=True)
+        # Sort for stable naming (still save all if --all-eligible)
+        posters.sort(key=lambda p: (p.vote_average, p.vote_count, p.width * p.height), reverse=True)
 
         saved = 0
         for i, p in enumerate(posters, start=1):
-            if saved >= max_per_movie:
+            if (not all_eligible) and (saved >= max_per_movie):
                 break
             url = tmdb.build_url(p.file_path)
-            suffix = f"-{i:02d}" if max_per_movie > 1 else ""
+            suffix = f"-{i:02d}" if (all_eligible or max_per_movie > 1) else ""
             fname = f"{rank:03d}-{safe_filename(title)}({year})-{imdb_id}{suffix}.jpg"
             dest = out_dir / fname
             ok = download_image(url, dest)
             status = "OK" if ok else "DL_FAIL"
             if ok:
                 saved += 1
-                # remember the very first saved path for dedup logging later
                 if imdb_id not in seen_paths:
                     seen_paths[imdb_id] = str(dest)
             writer.writerow([list_name, rank, imdb_id, tmdb_id, title, year, row.averageRating, row.numVotes,
@@ -305,13 +302,14 @@ def run(
     out_dir: Path,
     limit: int,
     min_votes: int,
-    min_long_edge: int,
-    accept_smaller: bool,
-    english_preferred: bool,
+    min_width: int,
+    min_height: int,
+    english_only: bool,
     tmdb_key: Optional[str],
     cache_dir: Path,
     max_per_movie: int,
     theatrical_only: bool,
+    all_eligible: bool,
     log_csv: Path,
     genres: List[str],
     per_genre_limit: int,
@@ -332,31 +330,45 @@ def run(
 
         if not skip_overall:
             overall = compute_top_overall(basics, ratings, limit=limit, min_votes=min_votes)
-            process_list(overall, "overall", out_dir, tmdb, min_long_edge, accept_smaller,
-                         english_preferred, theatrical_only, max_per_movie, writer, seen_paths)
+            process_list(overall, "overall", out_dir, tmdb,
+                         min_width, min_height, english_only, theatrical_only,
+                         max_per_movie, all_eligible, writer, seen_paths)
 
         if genres:
             by_genre = compute_top_by_genre(basics, ratings, genres, per_genre_limit, min_votes)
             for g, df in by_genre.items():
                 name = f"genre:{g}"
-                process_list(df, name, out_dir, tmdb, min_long_edge, accept_smaller,
-                             english_preferred, theatrical_only, max_per_movie, writer, seen_paths)
+                process_list(df, name, out_dir, tmdb,
+                             min_width, min_height, english_only, theatrical_only,
+                             max_per_movie, all_eligible, writer, seen_paths)
 
 # ---------------- CLI ----------------
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Download highest-res posters for IMDb top-rated movies via TMDb (overall + per-genre, dedup aware)"
+        description="Download highest-res English posters for IMDb top-rated movies via TMDb (overall + per-genre, dedup aware)"
     )
     p.add_argument("--out", type=Path, default=Path("posters"), help="Output directory for posters")
     p.add_argument("--limit", type=int, default=500, help="Overall Top-N to process")
     p.add_argument("--min-votes", type=int, default=25000, help="Minimum votes for inclusion")
-    p.add_argument("--min-long-edge", type=int, default=2160, help="Minimum longer edge in pixels (4K vertical ≈ 2160)")
-    p.add_argument("--accept-smaller", action="store_true", help="Allow saving posters smaller than --min-long-edge")
-    p.add_argument("--english-preferred", action="store_true", help="Prefer English/neutral posters when querying TMDb")
+
+    # New: explicit resolution gate (defaults to 2000x3000)
+    p.add_argument("--min-width", type=int, default=2000, help="Minimum poster width in pixels")
+    p.add_argument("--min-height", type=int, default=3000, help="Minimum poster height in pixels")
+
+    # New: English-only by default
+    p.add_argument("--english-only", action="store_true", help="Restrict to English posters only (iso_639_1 == 'en')")
+    p.set_defaults(english_only=True)  # default on
+
     p.add_argument("--tmdb-key", default=os.getenv("TMDB_API_KEY"), help="TMDb API key (or set TMDB_API_KEY env var)")
     p.add_argument("--cache", type=Path, default=Path(".imdb_cache"), help="IMDb datasets cache folder")
-    p.add_argument("--max-per-movie", type=int, default=1, help="Maximum posters to save per title after filtering and sorting")
-    p.add_argument("--theatrical-only", action="store_true", help="Heuristic: keep likely theatrical one-sheets (English/neutral + highest-voted)")
+
+    # Legacy knobs (kept for compatibility)
+    p.add_argument("--max-per-movie", type=int, default=1, help="Cap posters per title AFTER filters (ignored with --all-eligible)")
+    p.add_argument("--theatrical-only", action="store_true", help="Legacy heuristic: English/neutral + highest-voted (ignored when --english-only)")
+
+    # New: download every poster that passes filters
+    p.add_argument("--all-eligible", action="store_true", help="Download all posters that meet filters (ignores --max-per-movie)")
+
     p.add_argument("--log", type=Path, default=Path("download_log.csv"), help="CSV log path")
     p.add_argument("--genres", type=str, default="", help="Comma-separated genres for per-genre lists (e.g., 'Action,Drama,Sci-Fi')")
     p.add_argument("--per-genre-limit", type=int, default=100, help="Number of top movies per genre")
@@ -370,13 +382,14 @@ if __name__ == "__main__":
         out_dir=args.out,
         limit=args.limit,
         min_votes=args.min_votes,
-        min_long_edge=args.min_long_edge,
-        accept_smaller=args.accept_smaller,
-        english_preferred=args.english_preferred,
+        min_width=args.min_width,
+        min_height=args.min_height,
+        english_only=args.english_only,
         tmdb_key=args.tmdb_key,
         cache_dir=args.cache,
         max_per_movie=args.max_per_movie,
         theatrical_only=args.theatrical_only,
+        all_eligible=args.all_eligible,
         log_csv=args.log,
         genres=genres,
         per_genre_limit=args.per_genre_limit,
